@@ -28,6 +28,10 @@ class MainWindow(QMainWindow):
         self._on_close = None
 
     def closeEvent(self, event):
+        # 对话框结束时 Qt 会再给主窗口一个非用户触发的关闭。那种情况不能退出。
+        if not event.spontaneous():
+            event.ignore()
+            return
         if self._on_close is not None:
             self._on_close()
         event.accept()
@@ -57,6 +61,7 @@ def install_app():
         if name.lower() == "windows11":
             app.setStyle(name)
             break
+    app.setQuitOnLastWindowClosed(False)
     _ensure_bridge(app)
     return app
 
@@ -98,26 +103,50 @@ def _as_parent(parent):
     return parent if isinstance(parent, QWidget) else None
 
 
+class _CenteredMessageBox(QMessageBox):
+    def showEvent(self, event):
+        super().showEvent(event)
+        parent = self.parentWidget()
+        if parent is None:
+            return
+        center = parent.frameGeometry().center()
+        geo = self.frameGeometry()
+        geo.moveCenter(center)
+        self.move(geo.topLeft())
+
+
 class _MessageBox:
     WARNING = "warning"
 
     def askyesno(self, title, message, parent=None, icon=None, **_kwargs) -> bool:
-        box = QMessageBox(_as_parent(parent))
-        box.setWindowTitle(title)
-        box.setText(str(message))
-        box.setIcon(QMessageBox.Icon.Warning if icon == self.WARNING else QMessageBox.Icon.Question)
+        icon = QMessageBox.Icon.Warning if icon == self.WARNING else QMessageBox.Icon.Question
+        box = self._box(parent, title, message, icon)
         box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         box.setDefaultButton(QMessageBox.StandardButton.No)
         return box.exec() == QMessageBox.StandardButton.Yes
 
     def showinfo(self, title, message, parent=None, **_kwargs):
-        QMessageBox.information(_as_parent(parent), title, str(message))
+        box = self._box(parent, title, message, QMessageBox.Icon.Information)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
 
     def showerror(self, title, message, parent=None, **_kwargs):
-        QMessageBox.critical(_as_parent(parent), title, str(message))
+        box = self._box(parent, title, message, QMessageBox.Icon.Critical)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
 
     def showwarning(self, title, message, parent=None, **_kwargs):
-        QMessageBox.warning(_as_parent(parent), title, str(message))
+        box = self._box(parent, title, message, QMessageBox.Icon.Warning)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        box.exec()
+
+    def _box(self, parent, title, message, icon):
+        box = _CenteredMessageBox(_as_parent(parent))
+        box.setWindowTitle(title)
+        box.setText(str(message))
+        box.setIcon(icon)
+        box.setWindowModality(Qt.WindowModality.ApplicationModal)
+        return box
 
 
 class _FileDialog:
@@ -199,6 +228,7 @@ class LoadingDialog(QDialog):
         super().__init__(parent)
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setModal(True)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setFixedSize(120, 120)
         self.setStyleSheet("background:#000000;")
         label = QLabel()
