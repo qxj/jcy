@@ -1,8 +1,9 @@
 """PySide6 界面辅助。控制器和各个页面共用对话框、加载页和回到主线程的方法。"""
 
 import sys
+import threading
 
-from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QThread, Qt, Signal
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +45,7 @@ class UiBridge(QObject):
 
 
 _bridge = None
+_bridge_lock = threading.Lock()
 
 
 def install_app():
@@ -55,6 +57,7 @@ def install_app():
         if name.lower() == "windows11":
             app.setStyle(name)
             break
+    _ensure_bridge(app)
     return app
 
 
@@ -64,13 +67,22 @@ def process_events():
         app.processEvents()
 
 
+def _ensure_bridge(app):
+    """回调对象必须在界面线程上。建在工作线程上时，排队的函数没有事件循环可跑。"""
+    global _bridge
+    with _bridge_lock:
+        if _bridge is None:
+            bridge = UiBridge()
+            gui = app.thread()
+            if QThread.currentThread() is not gui:
+                bridge.moveToThread(gui)
+            _bridge = bridge
+        return _bridge
+
+
 def post_to_ui(fn):
     """从工作线程把函数排回界面线程。"""
-    global _bridge
-    install_app()
-    if _bridge is None:
-        _bridge = UiBridge()
-    _bridge.invoke.emit(fn)
+    _ensure_bridge(install_app()).invoke.emit(fn)
 
 
 def hwnd_of(widget) -> int:
