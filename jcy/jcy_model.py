@@ -1,5 +1,5 @@
 import json
-from tkinter import messagebox
+from jcy_qt import messagebox
 from jcy_view import MagicAffixUnifiedTable
 from jcy_constants import *
 from jcy_paths import *

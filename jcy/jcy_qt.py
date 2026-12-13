@@ -1,0 +1,215 @@
+"""PySide6 界面辅助。控制器和各个页面共用对话框、加载页和回到主线程的方法。"""
+
+import sys
+
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
+from PySide6.QtGui import QFont, QIcon
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QStyleFactory,
+    QVBoxLayout,
+    QWidget,
+)
+from PySide6.QtGui import QMovie
+
+from jcy_constants import APP_FULL_NAME, APP_SIZE
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self._on_close = None
+
+    def closeEvent(self, event):
+        if self._on_close is not None:
+            self._on_close()
+        event.accept()
+
+
+class UiBridge(QObject):
+    invoke = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.invoke.connect(self._run, Qt.ConnectionType.QueuedConnection)
+
+    def _run(self, fn):
+        fn()
+
+
+_bridge = None
+
+
+def install_app():
+    app = QApplication.instance()
+    if app is None:
+        app = QApplication(sys.argv)
+    app.setFont(QFont("微软雅黑", 10))
+    for name in QStyleFactory.keys():
+        if name.lower() == "windows11":
+            app.setStyle(name)
+            break
+    return app
+
+
+def process_events():
+    app = QApplication.instance()
+    if app is not None:
+        app.processEvents()
+
+
+def post_to_ui(fn):
+    """从工作线程把函数排回界面线程。"""
+    global _bridge
+    install_app()
+    if _bridge is None:
+        _bridge = UiBridge()
+    _bridge.invoke.emit(fn)
+
+
+def hwnd_of(widget) -> int:
+    if widget is None:
+        return 0
+    try:
+        return int(widget.winId())
+    except Exception:
+        return 0
+
+
+def _as_parent(parent):
+    return parent if isinstance(parent, QWidget) else None
+
+
+class _MessageBox:
+    WARNING = "warning"
+
+    def askyesno(self, title, message, parent=None, icon=None, **_kwargs) -> bool:
+        box = QMessageBox(_as_parent(parent))
+        box.setWindowTitle(title)
+        box.setText(str(message))
+        box.setIcon(QMessageBox.Icon.Warning if icon == self.WARNING else QMessageBox.Icon.Question)
+        box.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
+        box.setDefaultButton(QMessageBox.StandardButton.No)
+        return box.exec() == QMessageBox.StandardButton.Yes
+
+    def showinfo(self, title, message, parent=None, **_kwargs):
+        QMessageBox.information(_as_parent(parent), title, str(message))
+
+    def showerror(self, title, message, parent=None, **_kwargs):
+        QMessageBox.critical(_as_parent(parent), title, str(message))
+
+    def showwarning(self, title, message, parent=None, **_kwargs):
+        QMessageBox.warning(_as_parent(parent), title, str(message))
+
+
+class _FileDialog:
+    def askopenfilename(self, parent=None, title="", filetypes=None, initialdir="", initialfile=""):
+        filters = ";;".join(f"{name} ({pattern})" for name, pattern in (filetypes or []))
+        start = initialdir or ""
+        if initialfile and start:
+            start = start.rstrip("\\/") + "\\" + initialfile
+        path, _selected = QFileDialog.getOpenFileName(_as_parent(parent), title, start, filters or "所有文件 (*.*)")
+        return path or ""
+
+    def askdirectory(self, parent=None, title=""):
+        path = QFileDialog.getExistingDirectory(_as_parent(parent), title)
+        return path or ""
+
+
+messagebox = _MessageBox()
+filedialog = _FileDialog()
+
+
+class StartupSplash(QDialog):
+    """盖住主窗口的启动页。准备好之前不让用户对着空白窗口。"""
+
+    def __init__(self, window, gif_path):
+        super().__init__(window)
+        self._running = True
+        self.setWindowTitle(APP_FULL_NAME)
+        self.setModal(False)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        width, height = APP_SIZE["width"], APP_SIZE["height"]
+        self.resize(width, height)
+        self.setStyleSheet("background:#ffffff; color:#444444;")
+
+        layout = QVBoxLayout(self)
+        layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label = QLabel()
+        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.movie = QMovie(str(gif_path))
+        if self.movie.isValid():
+            self.image_label.setMovie(self.movie)
+            self.movie.start()
+        layout.addWidget(self.image_label)
+        self.status = QLabel("正在启动…")
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status.setFont(QFont("微软雅黑", 12))
+        layout.addWidget(self.status)
+
+        window.setWindowTitle(APP_FULL_NAME)
+        window.resize(width, height)
+        screen = QApplication.primaryScreen()
+        if screen is not None:
+            area = screen.availableGeometry()
+            window.move(max(0, area.x() + (area.width() - width) // 2), max(0, area.y() + (area.height() - height) // 2))
+        self._follow(window)
+
+    def _follow(self, window):
+        frame = window.frameGeometry()
+        self.move(frame.x(), frame.y())
+
+    def set_status(self, text):
+        if not self._running:
+            return
+        self.status.setText(text)
+        process_events()
+
+    def lift(self):
+        if self._running:
+            self.raise_()
+            self.activateWindow()
+
+    def close(self):
+        self._running = False
+        self.movie.stop()
+        super().close()
+
+
+class LoadingDialog(QDialog):
+    def __init__(self, parent, gif_path):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setFixedSize(120, 120)
+        self.setStyleSheet("background:#000000;")
+        label = QLabel()
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.movie = QMovie(str(gif_path))
+        if self.movie.isValid():
+            label.setMovie(self.movie)
+            self.movie.start()
+        layout = QVBoxLayout(self)
+        layout.addWidget(label)
+        self.show()
+        process_events()
+
+    def update_idletasks(self):
+        process_events()
+
+    def update(self):
+        process_events()
+
+    def close(self):
+        self.movie.stop()
+        super().close()
+
+
+def window_icon(path):
+    return QIcon(str(path))
