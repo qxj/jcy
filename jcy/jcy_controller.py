@@ -66,6 +66,113 @@ def _acquire_app_mutex() -> bool:
     return True
 
 
+def _native_open_filename(hwnd, title, folder, filename):
+    """用系统文件框并强制打开 folder。取消返回空字符串，系统框不可用时返回 None。"""
+    ole32 = ctypes.windll.ole32
+    shell32 = ctypes.windll.shell32
+    ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    ole32.CoTaskMemFree.restype = None
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", ctypes.c_ulong),
+            ("Data2", ctypes.c_ushort),
+            ("Data3", ctypes.c_ushort),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class FILTERSPEC(ctypes.Structure):
+        _fields_ = [("pszName", ctypes.c_wchar_p), ("pszSpec", ctypes.c_wchar_p)]
+
+    def guid_of(text):
+        value = GUID()
+        if ole32.CLSIDFromString(text, ctypes.byref(value)) < 0:
+            raise OSError(text)
+        return value
+
+    def com_call(ptr, index, restype, argtypes):
+        table = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
+        slot = ctypes.cast(table, ctypes.POINTER(ctypes.c_void_p))[index]
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(slot)
+
+    def release(ptr):
+        if ptr:
+            com_call(ptr, 2, ctypes.c_ulong, [])(ptr)
+
+    def shell_path(shell_item):
+        name = ctypes.c_wchar_p()
+        if com_call(shell_item, 5, ctypes.HRESULT, [ctypes.c_int, ctypes.POINTER(ctypes.c_wchar_p)])(
+            shell_item, 0x80058000, ctypes.byref(name)
+        ) < 0:
+            return ""
+        chosen = name.value or ""
+        if name:
+            ole32.CoTaskMemFree(ctypes.cast(name, ctypes.c_void_p))
+        return chosen
+
+    started = ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+    dialog = ctypes.c_void_p()
+    item = ctypes.c_void_p()
+    result = ctypes.c_void_p()
+    try:
+        clsid = guid_of("{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}")
+        iid = guid_of("{D57C7288-D4AD-4768-BE02-9D969532D960}")
+        shell32.SHCreateItemFromParsingName.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_void_p, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)
+        ]
+        shell32.SHCreateItemFromParsingName.restype = ctypes.HRESULT
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(GUID), ctypes.c_void_p, ctypes.c_ulong,
+            ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p),
+        ]
+        ole32.CoCreateInstance.restype = ctypes.HRESULT
+        if ole32.CoCreateInstance(ctypes.byref(clsid), None, 1, ctypes.byref(iid), ctypes.byref(dialog)) < 0:
+            return None
+
+        specs = (FILTERSPEC * 2)(("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe"))
+        if com_call(dialog, 4, ctypes.HRESULT, [ctypes.c_uint, ctypes.POINTER(FILTERSPEC)])(
+            dialog, 2, specs
+        ) < 0:
+            return None
+        options = ctypes.c_ulong()
+        if com_call(dialog, 10, ctypes.HRESULT, [ctypes.POINTER(ctypes.c_ulong)])(dialog, ctypes.byref(options)) < 0:
+            return None
+        # 必须用 SetFolder。只设 initialdir 时，Windows 会沿用上次的素材目录。
+        options.value |= 0x40 | 0x800 | 0x1000
+        com_call(dialog, 9, ctypes.HRESULT, [ctypes.c_ulong])(dialog, options.value)
+        if folder:
+            shell_iid = guid_of("{43826D1E-E718-42EE-BC55-A1E261C37BFE}")
+            if shell32.SHCreateItemFromParsingName(folder, None, ctypes.byref(shell_iid), ctypes.byref(item)) >= 0:
+                com_call(dialog, 12, ctypes.HRESULT, [ctypes.c_void_p])(dialog, item)
+                got = ctypes.c_void_p()
+                if com_call(dialog, 13, ctypes.HRESULT, [ctypes.POINTER(ctypes.c_void_p)])(dialog, ctypes.byref(got)) < 0:
+                    return None
+                opened = shell_path(got)
+                release(got)
+                if os.path.normcase(opened) != os.path.normcase(folder):
+                    return None
+
+        if filename:
+            com_call(dialog, 15, ctypes.HRESULT, [ctypes.c_wchar_p])(dialog, filename)
+        if title:
+            com_call(dialog, 17, ctypes.HRESULT, [ctypes.c_wchar_p])(dialog, title)
+
+        shown = com_call(dialog, 3, ctypes.HRESULT, [ctypes.c_void_p])(dialog, hwnd or 0)
+        if shown < 0:
+            return ""
+        if com_call(dialog, 20, ctypes.HRESULT, [ctypes.POINTER(ctypes.c_void_p)])(dialog, ctypes.byref(result)) < 0:
+            return ""
+        return shell_path(result)
+    except (OSError, ctypes.ArgumentError, ValueError):
+        return None
+    finally:
+        release(result)
+        release(item)
+        release(dialog)
+        if started == 0:
+            ole32.CoUninitialize()
+
+
 class FeatureController:
 
     def __init__(self, master, splash=None):
@@ -769,13 +876,31 @@ class FeatureController:
         dialog.wait_window()
         return chosen["path"]
 
+    def _ask_d2r_exe(self, title: str) -> str:
+        """打开文件框时落到当前 D2R.exe 所在目录。"""
+        current = D2R_EXE.get()
+        folder = str(current.parent) if current and current.parent.is_dir() else ""
+        filename = current.name if current else "D2R.exe"
+        try:
+            hwnd = self.master.winfo_id()
+        except tk.TclError:
+            hwnd = 0
+        chosen = _native_open_filename(hwnd, title, folder, filename)
+        if chosen is not None:
+            return chosen
+        options = {
+            "parent": self.master,
+            "title": title,
+            "filetypes": [("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe")],
+        }
+        if folder:
+            options["initialdir"] = folder
+            options["initialfile"] = filename
+        return filedialog.askopenfilename(**options)
+
     def _browse_d2r(self) -> Path | None:
         while True:
-            selected = filedialog.askopenfilename(
-                parent=self.master,
-                title="选择 D2R.exe",
-                filetypes=[("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe")],
-            )
+            selected = self._ask_d2r_exe("选择 D2R.exe")
             if not selected:
                 return None
             exe = Path(selected)
@@ -786,11 +911,7 @@ class FeatureController:
     def choose_game_path(self):
         """记住新的游戏路径。当前这次仍使用启动时定位到的模组。"""
         current = D2R_EXE.get()
-        selected = filedialog.askopenfilename(
-            parent=self.master,
-            title="选择新的 D2R.exe，重新打开控制器后生效",
-            filetypes=[("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe")],
-        )
+        selected = self._ask_d2r_exe("选择新的 D2R.exe，重新打开控制器后生效")
         if not selected:
             return
         exe = Path(selected)
