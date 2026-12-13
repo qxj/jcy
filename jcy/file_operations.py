@@ -2717,7 +2717,11 @@ class FileOperations:
             return 0, 0
 
         file_path = os.path.join(MOD_PATH, "data/global/dataversionbuild.txt")
-        os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        try:
+            os.makedirs(os.path.dirname(file_path), exist_ok=True)
+        except OSError as exc:
+            print(f"[dataversionbuild] 写入失败: {exc}")
+            return 0, 0
 
         current_version = None
         if os.path.exists(file_path):
@@ -2731,8 +2735,12 @@ class FileOperations:
         if current_version == target_version:
             return 1, 1
 
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(target_version)
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write(target_version)
+        except OSError as exc:
+            print(f"[dataversionbuild] 写入失败: {exc}")
+            return 0, 0
 
         return 1, 1
 

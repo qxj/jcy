@@ -1341,7 +1341,8 @@ class MagicAffixUnifiedTable(tk.Frame):
         cfg = self.get()
 
         try:
-            self._save_settings(cfg)
+            if not self._save_settings(cfg):
+                return
         except Exception as exc:
             messagebox.showerror(
                 "保存失败",
@@ -1367,13 +1368,26 @@ class MagicAffixUnifiedTable(tk.Frame):
         self.canvas.bind("<Leave>", lambda e: self.canvas.unbind_all("<MouseWheel>"))
 
     def _save_settings(self, cfg):
-        """独立保存配置。"""
-        # save settings
+        """独立保存配置。目录不可写时提权后由新进程写回。"""
+        if not self.controller._mod_dir_writable():
+            if not messagebox.askyesno(
+                "需要管理员权限",
+                "游戏目录不可写，保存这项设置需要管理员权限。\n"
+                "是否以管理员身份重新打开并写回？",
+                parent=self.winfo_toplevel(),
+            ):
+                return False
+            snapshot = dict(jcy_config.SETTINGS)
+            snapshot[Function.MAGIC_ITEM.value] = cfg
+            self.controller.feature_state_manager.save_settings(snapshot)
+            self.controller._relaunch_elevated([])
+            return False
+
         jcy_config.SETTINGS[Function.MAGIC_ITEM.value] = cfg
         self.controller.feature_state_manager.save_settings(jcy_config.SETTINGS)
         self.controller.feature_state_manager.load_settings()
-        # modify txt
         self.controller.file_operations.modify_magic_affixs(cfg)
+        return True
 
 
 class D2RLauncherApp(tk.Frame):
@@ -1684,23 +1698,7 @@ class D2RLauncherApp(tk.Frame):
             print(f"启动失败: {e}")
 
     def release_mutex(self):
-        try:
-            cmd_list = [str(HANDLE64_PATH), "-a", "Check For Other Instances", "-nobanner"]
-            print(f"执行命令: {' '.join(cmd_list)}")
-
-            result = subprocess.run(cmd_list, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=5)
-            output_lines = result.stdout.splitlines()
-
-            for line in output_lines:
-                parts = line.split()
-                if len(parts) >= 6:
-                    pid, handle = parts[2], parts[5]
-                    subprocess.run([str(HANDLE64_PATH), "-p", pid, "-c", handle, "-y"], stdout=subprocess.DEVNULL)
-            print("释放互斥体成功")
-        except subprocess.TimeoutExpired:
-            print("调用 handle64 超时")
-        except Exception as e:
-            print(f"释放互斥体失败: {e}")
+        run_release_mutex()
 
     def launch_all_accounts(self):
         self.sync_ui_to_config()
@@ -1933,6 +1931,14 @@ class AssetManagerUI(tk.Frame):
         asset = ASSET_DICT.get(asset_id)
         if not asset:
             return messagebox.showerror("错误", f"找不到素材包：{asset_id}")
+
+        if not self.controller._mod_dir_writable():
+            if messagebox.askyesno(
+                "需要管理员权限",
+                "游戏目录不可写，移除素材需要管理员权限。\n将重新打开控制器，请在新窗口中再次移除。是否继续？",
+            ):
+                self.controller._relaunch_elevated([])
+            return
 
         try:
             result = self.controller.file_operations.remove_asset(asset)
@@ -2202,6 +2208,13 @@ class AssetSelectionDialog(tk.Toplevel):
 
     def _apply_asset(self, asset):
         """应用素材；若原素材移除失败，则停止应用新素材。"""
+        if not self.controller._mod_dir_writable():
+            if messagebox.askyesno(
+                "需要管理员权限",
+                "游戏目录不可写，应用素材需要管理员权限。\n将重新打开控制器，请在新窗口中再次应用。是否继续？",
+            ):
+                self.controller._relaunch_elevated([])
+            return
         try:
             asset_type = asset.get("type")
             if not asset_type or asset_type not in {t.get("type") for t in self._types}:

@@ -29,6 +29,43 @@ from upgrade_dialog import UpgradeDialog
 from pathlib import Path
 
 
+_APP_MUTEX = None
+
+
+def _version_needs_upgrade() -> bool:
+    try:
+        if not VERSION_PATH.exists():
+            return True
+        return VERSION_PATH.read_text(encoding="utf-8").strip() != APP_VERSION
+    except OSError:
+        return True
+
+
+def _release_app_mutex():
+    global _APP_MUTEX
+    if _APP_MUTEX:
+        ctypes.windll.kernel32.CloseHandle(_APP_MUTEX)
+        _APP_MUTEX = None
+
+
+def _acquire_app_mutex() -> bool:
+    """普通用户创建不了 Global\\ 互斥体，失败时退回 Local\\。"""
+    global _APP_MUTEX
+    kernel32 = ctypes.windll.kernel32
+    names = [MUTEX_NAME]
+    if MUTEX_NAME.startswith("Global\\"):
+        names.append("Local\\" + MUTEX_NAME[len("Global\\"):])
+    last_error = 0
+    for name in names:
+        handle = kernel32.CreateMutexW(None, False, name)
+        last_error = kernel32.GetLastError()
+        if handle:
+            _APP_MUTEX = handle
+            return last_error != ERROR_ALREADY_EXISTS
+    print(f"创建单实例互斥体失败: {last_error}")
+    return True
+
+
 class FeatureController:
 
     def __init__(self, master, splash=None):
@@ -77,27 +114,48 @@ class FeatureController:
         jcy_config.SETS = self.file_operations.load_sets()
         jcy_config.SETITEMS = self.file_operations.load_setitems()
         
-        # 升级检查
+        # 升级检查。游戏目录不可写时才提权，不在启动时无条件弹 UAC。
         self._splash("正在检查更新…")
-        need_upgrade = ensure_appdata_files()
-        if need_upgrade:
-            self.upgrade_setting()
-
-        # D2R游戏版本号检查/更新
-        self.file_operations.modify_data_version_build()
-
-        # 换过 jcy.mpq 后，标记文件会一起消失。配置和已选素材都按 AppData 里的记录写回去。
+        self._skip_mod_writes = False
         self.pending_asset_notes = []
+        force_reset = "--global-reset" in sys.argv
+        need_upgrade = _version_needs_upgrade()
         settings_dirty = self._saved_settings_need_apply()
         assets_dirty = self._saved_assets_need_apply()
-        if settings_dirty:
-            self._splash("正在把已保存的配置写入模组…")
-            self._sync_config_mods()
-        if assets_dirty:
-            self.pending_asset_notes = self.reapply_saved_assets()
-        if settings_dirty or assets_dirty:
-            # 有失败项时不写素材指纹，下次启动会再试。配置指纹照常写，避免每次都重写全部设置。
-            self._write_applied_stamp(include_assets=not self.pending_asset_notes)
+        needs_write = force_reset or need_upgrade or settings_dirty or assets_dirty
+        if needs_write and not self._mod_dir_writable():
+            if messagebox.askyesno(
+                "需要管理员权限",
+                "要把配置写入游戏目录，但当前没有写入权限。\n是否以管理员身份重新打开控制器？",
+                parent=self.master,
+            ):
+                args = ["--global-reset"] if force_reset or need_upgrade else []
+                self._relaunch_elevated(args)
+            self._skip_mod_writes = True
+
+        if not self._skip_mod_writes and (force_reset or need_upgrade):
+            ensure_appdata_files()
+            self.upgrade_setting()
+        elif not self._skip_mod_writes:
+            ensure_appdata_files()
+
+        if not self._skip_mod_writes:
+            try:
+                self.file_operations.modify_data_version_build()
+            except OSError as exc:
+                print(f"[dataversionbuild] {exc}")
+
+            # 换过 jcy.mpq 后，标记文件会一起消失。配置和已选素材都按 AppData 里的记录写回去。
+            settings_dirty = self._saved_settings_need_apply()
+            assets_dirty = self._saved_assets_need_apply()
+            if settings_dirty:
+                self._splash("正在把已保存的配置写入模组…")
+                self._sync_config_mods()
+            if assets_dirty:
+                self.pending_asset_notes = self.reapply_saved_assets()
+            if settings_dirty or assets_dirty:
+                # 有失败项时不写素材指纹，下次启动会再试。配置指纹照常写，避免每次都重写全部设置。
+                self._write_applied_stamp(include_assets=not self.pending_asset_notes)
 
         # 初始化 UI (根据jcy_model, 并设置默认值)
         self._splash("正在准备界面…")
@@ -202,6 +260,40 @@ class FeatureController:
                 if dialog:
                     dialog.log(f"[同步] {fid}: {value}")
                     dialog.step()
+        magic = self.feature_state_manager.loaded_states.get(Function.MAGIC_ITEM.value)
+        if isinstance(magic, dict):
+            self.file_operations.modify_magic_affixs(magic)
+
+    def _mod_dir_writable(self) -> bool:
+        if is_admin():
+            return True
+        try:
+            return can_write_dir(os.fspath(MOD_PATH))
+        except OSError:
+            return False
+
+    def _relaunch_elevated(self, extra_args) -> bool:
+        """提权并重新打开控制器。成功时进程直接退出。"""
+        file, params = program_command(extra_args)
+        shutdown_elevated_worker()
+        _release_app_mutex()
+        ok, err, handle = run_elevated(file, params, show=1, wait=False)
+        if handle:
+            ctypes.windll.kernel32.CloseHandle(handle)
+        if not ok:
+            if not _acquire_app_mutex():
+                messagebox.showerror("启动失败", "已有另一个控制器实例在运行。", parent=self.master)
+                os._exit(1)
+            if err == ERROR_CANCELLED:
+                messagebox.showwarning("已取消", "未授予管理员权限。", parent=self.master)
+            else:
+                messagebox.showerror("提权失败", f"无法以管理员身份启动（错误码 {err}）。", parent=self.master)
+            return False
+        try:
+            self.master.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
     def _settings_fingerprint(self) -> str:
         payload = json.dumps(
@@ -500,6 +592,15 @@ class FeatureController:
             confirm = messagebox.askyesno("确认重置", "将基于已保存的配置，重置所有设置及相关素材？", icon=messagebox.WARNING)
             if not confirm:
                 return  # 用户取消，直接跳出
+
+        if not self._mod_dir_writable():
+            if messagebox.askyesno(
+                "需要管理员权限",
+                "游戏目录不可写，重置需要管理员权限。\n是否以管理员身份重新打开控制器并继续？",
+                parent=self.master,
+            ):
+                self._relaunch_elevated(["--global-reset"])
+            return
             
         # 同步APP信息到JSON
         self.file_operations.sync_app_data()
@@ -736,6 +837,21 @@ class FeatureController:
 
 
     def apply_settings_with_loading(self):
+        if not self._mod_dir_writable():
+            if not messagebox.askyesno(
+                "需要管理员权限",
+                "游戏目录不可写，应用设置需要管理员权限。\n"
+                "将保留当前修改，并以管理员身份重新打开后写回 MOD 文件。是否继续？",
+                parent=self.master,
+            ):
+                return
+            snapshot = copy.deepcopy(jcy_config.SETTINGS)
+            for fid, var in self.feature_view.feature_vars.items():
+                snapshot[fid] = var.get()
+            self.feature_state_manager.save_settings(snapshot)
+            self._relaunch_elevated([])
+            return
+
         loading = LoadingDialog(self.master, LOADING_PATH)
 
         loading.update_idletasks()
@@ -979,30 +1095,18 @@ class LoadingDialog(tk.Toplevel):
 
 
 def create_directory_link(source, link) -> tuple[bool, str]:
-    """把 link 建成指向 source 的目录符号链接。调用方需要已有管理员权限。"""
+    """把 link 建成指向 source 的目录符号链接。权限不够时只提权这一次。"""
     source = os.path.normpath(str(source))
     link = os.path.normpath(str(link))
-    if '"' in source or '"' in link:
-        return False, "路径里不能包含引号。"
-
-    parent_dir = os.path.dirname(link)
-    if not os.path.exists(parent_dir):
-        try:
-            os.makedirs(parent_dir)
-        except OSError as error:
-            return False, f"无法创建目录: {parent_dir}\n{error}\n请尝试以管理员身份运行程序。"
-
     if os.path.lexists(link):
         return False, f"目标已存在：{link}"
 
-    command = f'mklink /d "{link}" "{source}"'
-    try:
-        output = subprocess.check_output(command, shell=True, stderr=subprocess.STDOUT, text=True)
-    except subprocess.CalledProcessError as error:
-        return False, (error.output or str(error)).strip()
-    except OSError as error:
-        return False, str(error)
-    return True, (output or "").strip()
+    result = make_directory_link(os.path.dirname(link), link, source)
+    if result.get("cancelled"):
+        return False, "未授予管理员权限，符号链接未创建。"
+    if result.get("ok"):
+        return True, (result.get("message") or "").strip()
+    return False, (result.get("message") or "创建失败").strip()
 
 
 if not getattr(sys, 'frozen', False):
@@ -1010,17 +1114,10 @@ if not getattr(sys, 'frozen', False):
 
 
 if __name__ == "__main__":
-    # ---- UAC ---- 
-    if not ctypes.windll.shell32.IsUserAnAdmin():
-        ctypes.windll.shell32.ShellExecuteW(
-            None, "runas", sys.executable, " ".join(sys.argv), None, 1)
-        sys.exit(0)
-
-    # ---- 单例检查 ----
+    # 单例检查。管理员权限改到具体操作时再申请。
     kernel32 = ctypes.windll.kernel32
     user32 = ctypes.windll.user32
-    mutex = kernel32.CreateMutexW(None, False, MUTEX_NAME)
-    if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+    if not _acquire_app_mutex():
         print("已有实例运行中, 显示实例窗口...")
         # 查找已有实例的主窗口
         hwnd = user32.FindWindowW(None, APP_FULL_NAME)  
