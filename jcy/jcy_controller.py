@@ -271,7 +271,7 @@ class FeatureController:
             self.splash.lift()
         d2r_dir = D2R_EXE.get().parent
         if str(D2R_EXE.get()):
-            master.title(f"{APP_FULL_NAME} — {d2r_dir}")
+            master.setWindowTitle(f"{APP_FULL_NAME} — {d2r_dir}")
 
         # 按照配置更新到UI
         self.feature_view.update_ui_state()
