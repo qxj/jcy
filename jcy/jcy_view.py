@@ -137,6 +137,7 @@ class FeatureView:
         self.tray_icon = None
         self._tray_cleanup_lock = threading.Lock()
         self._tray_cleanup_done = False
+        self._apply_ready = False
 
         master.setWindowTitle(APP_FULL_NAME)
         self._create_ui()
@@ -165,6 +166,7 @@ class FeatureView:
             button.clicked.connect(command)
             button_row.addWidget(button)
         self.apply_button = QPushButton("应用设置")
+        self.apply_button.setEnabled(False)
         self.apply_button.clicked.connect(self.controller.apply_settings_with_loading)
         button_row.addWidget(self.apply_button)
 
@@ -174,6 +176,7 @@ class FeatureView:
         rune_tab = ItemNotificationTable(config_dict=jcy_config.SETTINGS, config_key=Function.ITEM_NOTIFICATION.value)
         self.add_tab(rune_tab, "道具提醒")
         self.feature_vars[Function.ITEM_NOTIFICATION.value] = rune_tab
+        self._watch(rune_tab)
 
         asset_tab = AssetManagerUI(self.controller)
         self.add_tab(asset_tab, "素材管理")
@@ -227,6 +230,7 @@ Email: CMCC_1020@163.com
                 feature = FlatSwitchRow(fid, child)
                 layout.addWidget(feature)
                 self.feature_vars[fid] = feature
+                self._watch(feature)
             layout.addStretch(1)
             self.add_tab(scroll_of(content), config.get("text"))
             return
@@ -284,6 +288,7 @@ Email: CMCC_1020@163.com
             current_col += colspan
             if fid and kind != WINDOWS:
                 self.feature_vars[fid] = feature
+                self._watch(feature)
         for index in range(total_columns):
             grid.setColumnStretch(index, 1)
         self.add_tab(scroll_of(grid_host), config.get("text"))
@@ -358,8 +363,23 @@ Email: CMCC_1020@163.com
     def on_tab_changed(self, index):
         if self.is_quitting:
             return
-        selected = self.notebook.tabText(index)
-        self.apply_button.setEnabled(selected not in ("素材管理", "D2R多开器", "免责声明"))
+        self.refresh_apply_button()
+
+    def _watch(self, feature):
+        changed = getattr(feature, "changed", None)
+        if changed is not None:
+            changed.connect(self.refresh_apply_button)
+
+    def refresh_apply_button(self, *_args):
+        if not self._apply_ready or self.is_quitting:
+            return
+        selected = ""
+        if self.notebook is not None and self.notebook.currentIndex() >= 0:
+            selected = self.notebook.tabText(self.notebook.currentIndex())
+        blocked = selected in ("素材管理", "D2R多开器", "免责声明")
+        dirty = False if blocked else self.controller.settings_dirty()
+        self.apply_button.setEnabled(not blocked and dirty)
+        self.apply_button.setToolTip("" if blocked or dirty else "当前没有需要应用的修改")
 
     def update_ui_state(self):
         tab_fids = [
@@ -373,6 +393,8 @@ Email: CMCC_1020@163.com
                 var.set(jcy_config.SETTINGS.get(fid, {}))
             elif fid in tab_fids:
                 var.set(jcy_config.SETTINGS.get(fid))
+        self._apply_ready = True
+        self.refresh_apply_button()
 
     def save_window_geometry(self):
         frame = self.master.frameGeometry()
@@ -408,6 +430,8 @@ Email: CMCC_1020@163.com
 
 
 class LabeledRadioGroup(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, data):
         super().__init__(data["text"])
         self.feature_id = feature_id
@@ -425,6 +449,7 @@ class LabeledRadioGroup(QGroupBox):
             button.setProperty("key", key)
             self.group.addButton(button)
             row.addWidget(button)
+        self.group.buttonClicked.connect(lambda *_: self.changed.emit())
 
     def get(self):
         button = self.group.checkedButton()
@@ -440,6 +465,8 @@ class LabeledRadioGroup(QGroupBox):
 
 
 class LabeledCheckGroup(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, data, default_selected=None):
         super().__init__(data["text"])
         self.feature_id = feature_id
@@ -455,6 +482,7 @@ class LabeledCheckGroup(QGroupBox):
             label = param["text"] if isinstance(param, dict) else str(param)
             box = QCheckBox(translate(label))
             box.setChecked(key in default_selected)
+            box.toggled.connect(lambda *_: self.changed.emit())
             self.boxes[key] = box
             row = idx // columns
             col = (idx % columns) * 2
@@ -482,6 +510,8 @@ class LabeledCheckGroup(QGroupBox):
 
 
 class LabeledSpinBox(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, text, from_=0, to=9, increment=1, default_value=0):
         super().__init__(text)
         self.feature_id = feature_id
@@ -490,6 +520,7 @@ class LabeledSpinBox(QGroupBox):
         self.spin.setSingleStep(int(increment))
         self.spin.setValue(int(default_value))
         self.spin.setReadOnly(True)
+        self.spin.valueChanged.connect(lambda *_: self.changed.emit())
         layout = QHBoxLayout(self)
         layout.addWidget(self.spin)
         layout.addStretch(1)
@@ -505,11 +536,14 @@ class LabeledSpinBox(QGroupBox):
 
 
 class LabeledEntry(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, text, default_value="", readonly=False):
         super().__init__(text)
         self.feature_id = feature_id
         self.entry = QLineEdit(str(default_value))
         self.entry.setReadOnly(readonly)
+        self.entry.textChanged.connect(lambda *_: self.changed.emit())
         layout = QHBoxLayout(self)
         layout.addWidget(self.entry)
 
@@ -521,6 +555,8 @@ class LabeledEntry(QGroupBox):
 
 
 class LabeledNumericArray(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, text, length=1, labels=None, default_values=None, min_value=None, max_value=None, max_per_row=3):
         title = f"{text}: {min_value}-{max_value}" if min_value is not None and max_value is not None else f"{text}"
         super().__init__(title)
@@ -546,6 +582,7 @@ class LabeledNumericArray(QGroupBox):
         for i in range(self.length):
             entry = QLineEdit(str(default_values[i]))
             entry.setFixedWidth(72)
+            entry.textChanged.connect(lambda *_: self.changed.emit())
             self.entries.append(entry)
             grid.addWidget(QLabel(labels[i] + ":"), i // per_row, (i % per_row) * 2)
             grid.addWidget(entry, i // per_row, (i % per_row) * 2 + 1)
@@ -564,6 +601,8 @@ class LabeledNumericArray(QGroupBox):
 
 
 class LabeledCoordinate(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, data):
         super().__init__(data.get("text", ""))
         self.feature_id = feature_id
@@ -572,6 +611,8 @@ class LabeledCoordinate(QGroupBox):
         self.entry_y = QLineEdit(str(params.get("y", 0)))
         self.entry_x.setFixedWidth(72)
         self.entry_y.setFixedWidth(72)
+        self.entry_x.textChanged.connect(lambda *_: self.changed.emit())
+        self.entry_y.textChanged.connect(lambda *_: self.changed.emit())
         row = QHBoxLayout(self)
         row.addWidget(QLabel("X:"))
         row.addWidget(self.entry_x)
@@ -597,6 +638,8 @@ class LabeledCoordinate(QGroupBox):
 
 
 class LabeledSelect(QGroupBox):
+    changed = Signal()
+
     def __init__(self, feature_id, data, default_selected=None):
         super().__init__(data["text"])
         self.feature_id = feature_id
@@ -605,6 +648,7 @@ class LabeledSelect(QGroupBox):
         params = data.get("params", {})
         for key, label in params.items():
             self.combo.addItem(str(label), key)
+        self.combo.currentIndexChanged.connect(lambda *_: self.changed.emit())
         if default_selected in params:
             index = self.combo.findData(default_selected)
             if index >= 0:
@@ -665,6 +709,7 @@ class LabeledWindowButton(QGroupBox):
 
 
 class ItemNotificationTable(QWidget):
+    changed = Signal()
     COLUMNS = ["名稱", "語音提示", "光柱提示", "光圈提示", "掉落提示"]
 
     def __init__(self, config_dict=None, config_key=None):
@@ -731,6 +776,7 @@ class ItemNotificationTable(QWidget):
         if self._silent:
             return
         self.config_dict[self.config_key][i][j] = box.isChecked()
+        self.changed.emit()
 
 
 class MagicAffixUnifiedTable(QWidget):
@@ -1465,6 +1511,8 @@ class AssetSelectionDialog(QDialog):
 
 
 class FlatSwitchRow(QWidget):
+    changed = Signal()
+
     def __init__(self, feature_id, data, default_selected=SWITCH_OFF):
         super().__init__()
         self.feature_id = feature_id
@@ -1496,6 +1544,7 @@ class FlatSwitchRow(QWidget):
         line.setFrameShape(QFrame.Shape.HLine)
         outer.addWidget(row_host)
         outer.addWidget(line)
+        self.group.buttonClicked.connect(lambda *_: self.changed.emit())
         self.set(default_selected)
 
     def get(self):

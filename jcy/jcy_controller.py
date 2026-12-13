@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import traceback
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QPushButton, QVBoxLayout
 from win11toast import toast
 import subprocess
@@ -201,6 +202,7 @@ class FeatureController:
         self.file_operations = FileOperations(self)
         # UI类 占位
         self.feature_view = None
+        self._applying = False
         # 注册控制器方法
         self._setup_feature_handlers()
         # 加载素材包配置
@@ -937,7 +939,17 @@ class FeatureController:
             messagebox.showerror("执行失败", f"错误详情：\n{detail}")
 
 
+    def settings_dirty(self) -> bool:
+        loaded = self.feature_state_manager.loaded_states
+        for fid, var in self.feature_view.feature_vars.items():
+            current = var.get()
+            if current is not None and current != loaded.get(fid):
+                return True
+        return False
+
     def apply_settings_with_loading(self):
+        if self._applying:
+            return
         if not self._mod_dir_writable():
             if not messagebox.askyesno(
                 "需要管理员权限",
@@ -952,9 +964,20 @@ class FeatureController:
             self.feature_state_manager.save_settings(snapshot)
             self._relaunch_elevated([])
             return
+        if not self.settings_dirty():
+            self.feature_view.refresh_apply_button()
+            return
 
+        self._applying = True
+        self.feature_view.apply_button.setEnabled(False)
         # 控件只能在界面线程读。工作线程里读会卡住，加载框也关不掉。
-        values = {fid: var.get() for fid, var in self.feature_view.feature_vars.items()}
+        try:
+            values = {fid: var.get() for fid, var in self.feature_view.feature_vars.items()}
+        except Exception as exc:
+            self._applying = False
+            self.feature_view.refresh_apply_button()
+            messagebox.showerror("应用失败", str(exc), parent=self.master)
+            return
         loading = LoadingDialog(self.master, LOADING_PATH)
         loading.update_idletasks()
         loading.update()
@@ -977,17 +1000,28 @@ class FeatureController:
         threading.Thread(target=worker, daemon=True).start()
 
 
+    def _close_loading(self, loading):
+        loading.hide()
+        loading.setModal(False)
+        loading.deleteLater()
+
     def _finish_apply(self, loading, changes_detected):
-        loading.close()
+        self._close_loading(loading)
+        QTimer.singleShot(0, lambda: self._show_apply_result(changes_detected))
 
+    def _show_apply_result(self, changes_detected):
+        self._applying = False
+        self.feature_view.refresh_apply_button()
         if changes_detected:
-            messagebox.showinfo("设置已应用", self.dialogs)
-        else:
-            messagebox.showinfo("完成", "无变化!")
-
+            messagebox.showinfo("设置已应用", self.dialogs, parent=self.master)
 
     def _fail_apply(self, loading, exc):
-        loading.close()
+        self._close_loading(loading)
+        QTimer.singleShot(0, lambda: self._show_apply_error(exc))
+
+    def _show_apply_error(self, exc):
+        self._applying = False
+        self.feature_view.refresh_apply_button()
         messagebox.showerror("应用失败", str(exc), parent=self.master)
 
 
