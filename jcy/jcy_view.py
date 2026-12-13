@@ -1816,6 +1816,7 @@ class AssetManagerUI(tk.Frame):
         entry = tk.Entry(top, textvariable=self.asset_dir, width=50)
         entry.pack(side="left", padx=4, fill="x", expand=True)
         tk.Button(top, text="选择目录", command=self._choose_dir).pack(side="left", padx=4)
+        tk.Button(top, text="一键应用已选素材", command=self._reapply_selected).pack(side="left", padx=4)
 
         ttk.Separator(self, orient="horizontal").pack(fill="x", pady=6)
 
@@ -1936,6 +1937,7 @@ class AssetManagerUI(tk.Frame):
         try:
             result = self.controller.file_operations.remove_asset(asset)
             if result.get("ok"):
+                self.controller._write_applied_stamp()
                 messagebox.showinfo("完成", result.get("message"))
             else:
                 messagebox.showerror("错误", result.get("message"))
@@ -1954,6 +1956,25 @@ class AssetManagerUI(tk.Frame):
             asset_dir_var=self.asset_dir,
             main_ui=self
         )
+
+    def _reapply_selected(self):
+        """把已保存的素材选择重新写入当前模组。"""
+        selected = [asset_id for asset_id in jcy_config.ASSET_CONFIG.values() if asset_id]
+        if not selected:
+            messagebox.showinfo("完成", "没有已选素材。")
+            return
+        self.controller.master.config(cursor="watch")
+        self.update_idletasks()
+        try:
+            notes = self.controller.reapply_saved_assets()
+            self.controller._write_applied_stamp(include_assets=not notes)
+        finally:
+            self.controller.master.config(cursor="")
+        self.refresh_main_list()
+        if notes:
+            messagebox.showwarning("部分素材未应用", "\n".join(notes))
+        else:
+            messagebox.showinfo("完成", f"已重新应用 {len(selected)} 个素材。")
 
     def _choose_dir(self):
         path = filedialog.askdirectory(title="选择素材存放目录")
@@ -2201,6 +2222,7 @@ class AssetSelectionDialog(tk.Toplevel):
 
             result = self.controller.file_operations.apply_asset(asset)
             if result.get("ok"):
+                self.controller._write_applied_stamp()
                 messagebox.showinfo("完成", result.get("message"))
             else:
                 messagebox.showerror("错误", result.get("message"))

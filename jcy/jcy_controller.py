@@ -1,5 +1,7 @@
 import copy
 import ctypes
+import hashlib
+import json
 import os
 import random
 import requests
@@ -29,16 +31,19 @@ from pathlib import Path
 
 class FeatureController:
 
-    def __init__(self, master):
+    def __init__(self, master, splash=None):
         self.master = master
+        self.splash = splash
         self.dialogs = "" 
         jcy_config.SETTINGS = {}
         
         # 定位 D2R.exe，并确定要改的 mods/jcy/jcy.mpq
+        self._splash("正在定位游戏…")
         if not self._locate_game():
             sys.exit(1)
 
         # 无配置文件,以默认文件为准
+        self._splash("正在读取配置…")
         if not os.path.exists(USER_SETTINGS_PATH):
             os.makedirs(os.path.dirname(USER_SETTINGS_PATH), exist_ok=True)
             shutil.copyfile(DEFAULT_SETTINGS_PATH, USER_SETTINGS_PATH)
@@ -62,15 +67,18 @@ class FeatureController:
         # 读取恐怖区域映射
         jcy_config.TERROR_ZONE = self.file_operations.load_terror_zone_mapper()
         # 加载本地化扩展字典
+        self._splash("正在读取本地化…")
         jcy_config.LOCAL_EXT_DICT = self.file_operations.load_local_ext_dicts()
         # 加载本地化原文件字典
         jcy_config.LOCAL_ORIGINAL_DICT = self.file_operations.load_local_original_dicts()
 
+        self._splash("正在读取装备数据…")
         jcy_config.UNIQUEITEMS = self.file_operations.load_uniqueitems()
         jcy_config.SETS = self.file_operations.load_sets()
         jcy_config.SETITEMS = self.file_operations.load_setitems()
         
         # 升级检查
+        self._splash("正在检查更新…")
         need_upgrade = ensure_appdata_files()
         if need_upgrade:
             self.upgrade_setting()
@@ -78,9 +86,25 @@ class FeatureController:
         # D2R游戏版本号检查/更新
         self.file_operations.modify_data_version_build()
 
+        # 换过 jcy.mpq 后，标记文件会一起消失。配置和已选素材都按 AppData 里的记录写回去。
+        self.pending_asset_notes = []
+        settings_dirty = self._saved_settings_need_apply()
+        assets_dirty = self._saved_assets_need_apply()
+        if settings_dirty:
+            self._splash("正在把已保存的配置写入模组…")
+            self._sync_config_mods()
+        if assets_dirty:
+            self.pending_asset_notes = self.reapply_saved_assets()
+        if settings_dirty or assets_dirty:
+            # 有失败项时不写素材指纹，下次启动会再试。配置指纹照常写，避免每次都重写全部设置。
+            self._write_applied_stamp(include_assets=not self.pending_asset_notes)
+
         # 初始化 UI (根据jcy_model, 并设置默认值)
+        self._splash("正在准备界面…")
         self.feature_config.all_features_config
         self.feature_view = FeatureView(master, self.feature_config.all_features_config, self)
+        if self.splash is not None:
+            self.splash.lift()
         d2r_dir = D2R_EXE.get().parent
         if str(D2R_EXE.get()):
             master.title(f"{APP_FULL_NAME} — {d2r_dir}")
@@ -90,6 +114,19 @@ class FeatureController:
 
         # 按配置显/隐面板
         self.feature_view.visible()
+        if self.splash is not None:
+            self.splash.close()
+        if self.pending_asset_notes:
+            messagebox.showwarning(
+                "部分素材未应用",
+                "已选素材已尝试重新应用。下面这些没有成功，下载后可在「素材管理」点「一键应用已选素材」：\n\n"
+                + "\n".join(self.pending_asset_notes),
+                parent=self.master,
+            )
+
+    def _splash(self, text):
+        if self.splash is not None:
+            self.splash.set_status(text)
 
 
     def _upgrade_config(self, dialog=None):
@@ -144,6 +181,7 @@ class FeatureController:
             if asset_modifed:
                 self.file_operations.save_asset_config()
 
+            self._write_applied_stamp()
             if dialog:
                 dialog.log("✅ 升级完成!")
 
@@ -158,11 +196,99 @@ class FeatureController:
         """同步配置到 Mod 文件，同时在 dialog 显示日志"""
         for fid, value in self.feature_state_manager.loaded_states.items():
             if handler := self._handlers.get(fid):
-                print(f"[同步] {fid}: {value}")   
+                print(f"[同步] {fid}: {value}")
+                self._splash(f"正在写入配置… {fid}")
                 handler(value)
                 if dialog:
                     dialog.log(f"[同步] {fid}: {value}")
                     dialog.step()
+
+    def _settings_fingerprint(self) -> str:
+        payload = json.dumps(
+            self.feature_state_manager.loaded_states,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _assets_fingerprint(self) -> str:
+        selected = {
+            asset_type: asset_id
+            for asset_type, asset_id in jcy_config.ASSET_CONFIG.items()
+            if asset_id
+        }
+        payload = json.dumps(selected, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _read_applied_stamp(self) -> dict:
+        path = self._applied_stamp_path()
+        if not os.path.isfile(path):
+            return {}
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _applied_stamp_path(self) -> str:
+        return os.path.join(MOD_PATH, "config", "applied.json")
+
+    def _saved_settings_need_apply(self) -> bool:
+        """模组里的标记是否对得上当前已保存的配置。换掉 jcy.mpq 后标记会消失。"""
+        path = self._applied_stamp_path()
+        if not os.path.isfile(path):
+            return True
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                saved = json.load(handle)
+        except (OSError, json.JSONDecodeError):
+            return True
+        return saved.get("settings") != self._settings_fingerprint()
+
+    def _saved_assets_need_apply(self) -> bool:
+        """已选素材是否还没写进当前这份 jcy.mpq。"""
+        saved = self._read_applied_stamp()
+        if "assets" not in saved:
+            return any(asset_id for asset_id in jcy_config.ASSET_CONFIG.values())
+        return saved.get("assets") != self._assets_fingerprint()
+
+    def reapply_saved_assets(self) -> list[str]:
+        """把素材配置里已选的包重新解进当前模组。失败时保留选择，不改成未配置。
+
+        返回失败说明。空列表表示全部成功，或当前没有已选素材。
+        """
+        notes = []
+        selected = [
+            (asset_type, asset_id)
+            for asset_type, asset_id in jcy_config.ASSET_CONFIG.items()
+            if asset_id
+        ]
+        for _asset_type, asset_id in selected:
+            asset = ASSET_DICT.get(asset_id)
+            if not asset:
+                notes.append(f"{asset_id}：找不到素材定义")
+                continue
+            name = asset.get("name") or str(asset_id)
+            self._splash(f"正在应用素材… {name}")
+            try:
+                result = self.file_operations.apply_asset(asset)
+            except Exception as exc:
+                notes.append(f"{name}：{exc}")
+                continue
+            if not result.get("ok"):
+                notes.append(f"{name}：{result.get('message')}")
+        return notes
+
+    def _write_applied_stamp(self, include_assets: bool = True) -> None:
+        path = self._applied_stamp_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        payload = {"settings": self._settings_fingerprint()}
+        if include_assets:
+            payload["assets"] = self._assets_fingerprint()
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
 
 
     
@@ -695,6 +821,7 @@ class FeatureController:
         # 保存当前状态到 settings.json
         self.feature_state_manager.save_settings(jcy_config.SETTINGS)
         self.feature_state_manager.load_settings()
+        self._write_applied_stamp()
 
         # 显示结果
         return changes_detected
@@ -702,6 +829,96 @@ class FeatureController:
 
     def open_appdata(self):
         subprocess.Popen(f'explorer "{CONFIG_PATH}"')  # 打开目录（Windows）
+
+
+class StartupSplash:
+    """盖在主窗口上的启动页。界面准备好之前，避免用户看到空白的 tk 窗口。"""
+
+    def __init__(self, root, gif_path):
+        self.root = root
+        self._running = True
+        self._i = 0
+        self.frames = []
+
+        root.title(APP_FULL_NAME)
+        root.protocol("WM_DELETE_WINDOW", lambda: os._exit(0))
+        width, height = APP_SIZE["width"], APP_SIZE["height"]
+        root.update_idletasks()
+        x = max(0, (root.winfo_screenwidth() - width) // 2)
+        y = max(0, (root.winfo_screenheight() - height) // 2)
+        root.geometry(f"{width}x{height}+{x}+{y}")
+
+        self.frame = tk.Frame(root, bg="#ffffff")
+        self.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
+
+        box = tk.Frame(self.frame, bg="#ffffff")
+        box.place(relx=0.5, rely=0.5, anchor="center")
+
+        self.image_label = tk.Label(box, bg="#ffffff")
+        self.image_label.pack()
+
+        self.status = tk.Label(
+            box,
+            text="正在启动…",
+            bg="#ffffff",
+            fg="#444444",
+            font=("微软雅黑", 12),
+        )
+        self.status.pack(pady=(16, 0))
+
+        self._load_gif(gif_path)
+        if self.frames:
+            self.image_label.config(image=self.frames[0])
+            root.after(80, self._animate)
+        root.update()
+
+    def _load_gif(self, gif_path):
+        try:
+            gif = Image.open(gif_path)
+        except Exception as error:
+            print(f"加载动画读取失败：{error}")
+            return
+        try:
+            while True:
+                self.frames.append(ImageTk.PhotoImage(gif.copy()))
+                gif.seek(len(self.frames))
+        except EOFError:
+            pass
+
+    def set_status(self, text):
+        if not self._running:
+            return
+        try:
+            self.status.config(text=text)
+            self.root.update()
+        except tk.TclError:
+            self._running = False
+
+    def _animate(self):
+        if not self._running or not self.frames:
+            return
+        try:
+            self.image_label.config(image=self.frames[self._i])
+        except tk.TclError:
+            self._running = False
+            return
+        self._i = (self._i + 1) % len(self.frames)
+        self.root.after(80, self._animate)
+
+    def lift(self):
+        if not self._running:
+            return
+        try:
+            self.frame.lift()
+        except tk.TclError:
+            self._running = False
+
+    def close(self):
+        self._running = False
+        try:
+            self.frame.destroy()
+        except tk.TclError:
+            pass
 
 
 class LoadingDialog(tk.Toplevel):
@@ -824,6 +1041,7 @@ if __name__ == "__main__":
     tkFont.nametofont("TkHeadingFont").configure(size=10)
     tkFont.nametofont("TkTextFont").configure(size=10)
 
-    app = FeatureController(root)
+    splash = StartupSplash(root, LOADING_PATH)
+    app = FeatureController(root, splash)
     
     root.mainloop()
