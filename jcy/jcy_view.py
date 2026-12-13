@@ -16,7 +16,7 @@ import win32process
 from cryptography.fernet import Fernet, InvalidToken
 from PIL import Image
 from PySide6.QtCore import Qt, Signal, QObject
-from PySide6.QtGui import QFont, QPixmap
+from PySide6.QtGui import QColor, QFont, QPalette, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -1524,7 +1524,9 @@ class FlatSwitchRow(QWidget):
         row.setContentsMargins(0, 6, 0, 6)
         category = QLabel(data.get("category", ""))
         category.setMinimumWidth(72)
-        category.setStyleSheet("color: gray;")
+        palette = category.palette()
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(128, 128, 128))
+        category.setPalette(palette)
         target = QLabel(data.get("target", ""))
         target.setMinimumWidth(140)
         event = QLabel(data.get("event", ""))

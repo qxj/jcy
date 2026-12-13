@@ -1004,6 +1004,8 @@ class FeatureController:
         loading.hide()
         loading.setModal(False)
         loading.deleteLater()
+        # 结果对话框要等加载提示卸完再出现，避免两个模态状态叠在一起。
+        process_events()
 
     def _finish_apply(self, loading, changes_detected):
         self._close_loading(loading)
