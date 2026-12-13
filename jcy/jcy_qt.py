@@ -4,7 +4,7 @@ import sys
 import threading
 
 from PySide6.QtCore import QObject, QThread, Qt, Signal
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QColor, QFont, QIcon, QMovie, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from PySide6.QtGui import QMovie
 
 from jcy_constants import APP_FULL_NAME, APP_SIZE
 
@@ -178,7 +177,8 @@ class StartupSplash(QDialog):
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         width, height = APP_SIZE["width"], APP_SIZE["height"]
         self.resize(width, height)
-        self.setStyleSheet("background:#ffffff; color:#444444;")
+        # 样式表会装上 QStyleSheetStyle。它和 Windows 11 样式一起停动画时会堆损坏。
+        self._fill(QColor("white"), QColor("#444444"))
 
         layout = QVBoxLayout(self)
         layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -192,6 +192,7 @@ class StartupSplash(QDialog):
         self.status = QLabel("正在启动…")
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.status.setFont(QFont("微软雅黑", 12))
+        self._fill(QColor("white"), QColor("#444444"), self.status)
         layout.addWidget(self.status)
 
         window.setWindowTitle(APP_FULL_NAME)
@@ -217,30 +218,59 @@ class StartupSplash(QDialog):
             self.raise_()
             self.activateWindow()
 
+    def _fill(self, background, text, widget=None):
+        target = self if widget is None else widget
+        palette = target.palette()
+        palette.setColor(QPalette.ColorRole.Window, background)
+        palette.setColor(QPalette.ColorRole.WindowText, text)
+        target.setPalette(palette)
+        target.setAutoFillBackground(True)
+
     def close(self):
         self._running = False
         self.movie.stop()
+        self.image_label.setMovie(None)
         super().close()
 
 
-class LoadingDialog(QDialog):
+class LoadingDialog(QWidget):
+    """盖在主窗口上的加载提示。
+
+    不用模态对话框，也不用样式表。Windows 11 样式会在主窗口被禁用时调用
+    QAbstractAnimation.stop，动画对象已经释放，进程以堆损坏退出。
+    """
+
     def __init__(self, parent, gif_path):
-        super().__init__(parent)
-        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
-        self.setModal(True)
-        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        host = parent.centralWidget() if parent is not None and parent.centralWidget() is not None else parent
+        super().__init__(host)
         self.setFixedSize(120, 120)
-        self.setStyleSheet("background:#000000;")
-        label = QLabel()
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setAttribute(Qt.WidgetAttribute.WA_AlwaysStackOnTop, True)
+        palette = self.palette()
+        palette.setColor(QPalette.ColorRole.Window, QColor("black"))
+        self.setPalette(palette)
+        self.setAutoFillBackground(True)
+        self.label = QLabel()
+        self.label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.movie = QMovie(str(gif_path))
         if self.movie.isValid():
-            label.setMovie(self.movie)
+            self.label.setMovie(self.movie)
             self.movie.start()
         layout = QVBoxLayout(self)
-        layout.addWidget(label)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.label)
+        self._center()
         self.show()
+        self.raise_()
         process_events()
+
+    def _center(self):
+        host = self.parentWidget()
+        if host is None:
+            return
+        self.move(max(0, (host.width() - self.width()) // 2), max(0, (host.height() - self.height()) // 2))
+
+    def setModal(self, _modal):
+        return
 
     def update_idletasks(self):
         process_events()
@@ -248,9 +278,22 @@ class LoadingDialog(QDialog):
     def update(self):
         process_events()
 
+    def hide(self):
+        self._stop_movie()
+        super().hide()
+
     def close(self):
-        self.movie.stop()
+        self._stop_movie()
         super().close()
+
+    def _stop_movie(self):
+        movie = self.movie
+        if movie is None:
+            return
+        self.movie = None
+        movie.stop()
+        self.label.setMovie(None)
+        movie.deleteLater()
 
 
 def window_icon(path):
