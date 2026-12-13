@@ -9,10 +9,8 @@ import shutil
 import sys
 import threading
 import time
-import tkinter as tk
-import tkinter.font as tkFont
-from PIL import Image, ImageTk
-from tkinter import messagebox, filedialog
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QPushButton, QVBoxLayout
 from win11toast import toast
 import subprocess
 
@@ -26,6 +24,7 @@ from jcy_view import FeatureView
 from jcy_assets import *
 from jcy_utils import *
 from upgrade_dialog import UpgradeDialog
+from jcy_qt import LoadingDialog, MainWindow, StartupSplash, filedialog, hwnd_of, install_app, messagebox, post_to_ui, process_events, window_icon
 from pathlib import Path
 
 
@@ -396,10 +395,6 @@ class FeatureController:
             else:
                 messagebox.showerror("提权失败", f"无法以管理员身份启动（错误码 {err}）。", parent=self.master)
             return False
-        try:
-            self.master.destroy()
-        except Exception:
-            pass
         os._exit(0)
 
     def _settings_fingerprint(self) -> str:
@@ -715,7 +710,7 @@ class FeatureController:
         # 创建升级对话框
         total_steps = len(jcy_config.SETTINGS) + sum(1 for v in jcy_config.ASSET_CONFIG.values() if v != 0)
         self.upgrade_dialog = UpgradeDialog(self.master, total_steps)
-        self.upgrade_dialog.update()  # 强制刷新UI，让对话框立即显示
+        self.upgrade_dialog.update()
 
         # 执行升级（阻塞式，但 dialog 可见）
         self._upgrade_config(dialog=self.upgrade_dialog)
@@ -729,7 +724,7 @@ class FeatureController:
     
     def _locate_game(self) -> bool:
         """确定 D2R.exe 和要写入的 jcy.mpq。控制器可以放在任意目录。"""
-        self.master.update_idletasks()
+        process_events()
 
         classic = classic_d2r_exe()
         if classic is not None and is_jcy_mod(local_mod_path()):
@@ -826,54 +821,45 @@ class FeatureController:
         return self._choose_d2r_dialog(candidates)
 
     def _choose_d2r_dialog(self, candidates: list[Path]) -> Path | None:
-        dialog = tk.Toplevel(self.master)
-        dialog.title("选择 D2R.exe")
-        dialog.transient(self.master)
-        dialog.grab_set()
-        dialog.resizable(True, False)
+        dialog = QDialog(self.master)
+        dialog.setWindowTitle("选择 D2R.exe")
+        dialog.resize(720, 280)
         chosen = {"path": None}
-
-        ttk_label = tk.Label(dialog, text="找到多个 D2R.exe，请选择要使用的游戏：")
-        ttk_label.pack(anchor="w", padx=12, pady=(12, 6))
-
-        listbox = tk.Listbox(dialog, width=100, height=min(8, len(candidates)))
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("找到多个 D2R.exe，请选择要使用的游戏："))
+        listbox = QListWidget()
         for candidate in candidates:
-            listbox.insert(tk.END, str(candidate))
-        listbox.selection_set(0)
-        listbox.pack(fill="both", expand=True, padx=12, pady=4)
-
-        buttons = tk.Frame(dialog)
-        buttons.pack(fill="x", padx=12, pady=12)
+            listbox.addItem(str(candidate))
+        listbox.setCurrentRow(0)
+        layout.addWidget(listbox, 1)
+        buttons = QHBoxLayout()
+        layout.addLayout(buttons)
 
         def use_selected():
-            selection = listbox.curselection()
-            if not selection:
+            row = listbox.currentRow()
+            if row < 0:
                 return
-            chosen["path"] = candidates[selection[0]]
-            dialog.destroy()
+            chosen["path"] = candidates[row]
+            dialog.accept()
 
         def browse():
             path = self._browse_d2r()
             if path is not None:
                 chosen["path"] = path
-                dialog.destroy()
+                dialog.accept()
 
-        def cancel():
-            dialog.destroy()
-
-        tk.Button(buttons, text="使用选中的", command=use_selected).pack(side="left", padx=4)
-        tk.Button(buttons, text="浏览其他路径", command=browse).pack(side="left", padx=4)
-        tk.Button(buttons, text="取消", command=cancel).pack(side="right", padx=4)
-        listbox.bind("<Double-Button-1>", lambda _event: use_selected())
-        dialog.protocol("WM_DELETE_WINDOW", cancel)
-
-        dialog.update_idletasks()
-        width = dialog.winfo_width()
-        height = dialog.winfo_height()
-        x = self.master.winfo_rootx() + max(0, (self.master.winfo_width() - width) // 2)
-        y = self.master.winfo_rooty() + max(0, (self.master.winfo_height() - height) // 2)
-        dialog.geometry(f"+{x}+{y}")
-        dialog.wait_window()
+        use_button = QPushButton("使用选中的")
+        browse_button = QPushButton("浏览其他路径")
+        cancel_button = QPushButton("取消")
+        use_button.clicked.connect(use_selected)
+        browse_button.clicked.connect(browse)
+        cancel_button.clicked.connect(dialog.reject)
+        listbox.itemDoubleClicked.connect(lambda _item: use_selected())
+        buttons.addWidget(use_button)
+        buttons.addWidget(browse_button)
+        buttons.addStretch(1)
+        buttons.addWidget(cancel_button)
+        dialog.exec()
         return chosen["path"]
 
     def _ask_d2r_exe(self, title: str) -> str:
@@ -881,22 +867,16 @@ class FeatureController:
         current = D2R_EXE.get()
         folder = str(current.parent) if current and current.parent.is_dir() else ""
         filename = current.name if current else "D2R.exe"
-        try:
-            hwnd = self.master.winfo_id()
-        except tk.TclError:
-            hwnd = 0
-        chosen = _native_open_filename(hwnd, title, folder, filename)
+        chosen = _native_open_filename(hwnd_of(self.master), title, folder, filename)
         if chosen is not None:
             return chosen
-        options = {
-            "parent": self.master,
-            "title": title,
-            "filetypes": [("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe")],
-        }
-        if folder:
-            options["initialdir"] = folder
-            options["initialfile"] = filename
-        return filedialog.askopenfilename(**options)
+        return filedialog.askopenfilename(
+            parent=self.master,
+            title=title,
+            filetypes=[("D2R.exe", "D2R.exe"), ("可执行文件", "*.exe")],
+            initialdir=folder,
+            initialfile=filename,
+        )
 
     def _browse_d2r(self) -> Path | None:
         while True:
@@ -974,23 +954,17 @@ class FeatureController:
             return
 
         loading = LoadingDialog(self.master, LOADING_PATH)
-
         loading.update_idletasks()
         loading.update()
 
         start_time = time.time()
-        MIN_SHOW = 0.5  # 最少显示 500ms
+        MIN_SHOW = 0.5
 
         def worker():
             result = self.apply_settings_core()
             elapsed = time.time() - start_time
             delay = max(0, MIN_SHOW - elapsed)
-
-            # ✅ 一切 UI 操作 回到主线程
-            self.master.after(
-                int(delay * 1000),
-                lambda: self._finish_apply(loading, result)
-            )
+            post_to_ui(lambda: QTimer.singleShot(int(delay * 1000), lambda: self._finish_apply(loading, result)))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -1068,153 +1042,6 @@ class FeatureController:
         subprocess.Popen(f'explorer "{CONFIG_PATH}"')  # 打开目录（Windows）
 
 
-class StartupSplash:
-    """盖在主窗口上的启动页。界面准备好之前，避免用户看到空白的 tk 窗口。"""
-
-    def __init__(self, root, gif_path):
-        self.root = root
-        self._running = True
-        self._i = 0
-        self.frames = []
-
-        root.title(APP_FULL_NAME)
-        root.protocol("WM_DELETE_WINDOW", lambda: os._exit(0))
-        width, height = APP_SIZE["width"], APP_SIZE["height"]
-        root.update_idletasks()
-        x = max(0, (root.winfo_screenwidth() - width) // 2)
-        y = max(0, (root.winfo_screenheight() - height) // 2)
-        root.geometry(f"{width}x{height}+{x}+{y}")
-
-        self.frame = tk.Frame(root, bg="#ffffff")
-        self.frame.place(relx=0, rely=0, relwidth=1, relheight=1)
-
-        box = tk.Frame(self.frame, bg="#ffffff")
-        box.place(relx=0.5, rely=0.5, anchor="center")
-
-        self.image_label = tk.Label(box, bg="#ffffff")
-        self.image_label.pack()
-
-        self.status = tk.Label(
-            box,
-            text="正在启动…",
-            bg="#ffffff",
-            fg="#444444",
-            font=("微软雅黑", 12),
-        )
-        self.status.pack(pady=(16, 0))
-
-        self._load_gif(gif_path)
-        if self.frames:
-            self.image_label.config(image=self.frames[0])
-            root.after(80, self._animate)
-        root.update()
-
-    def _load_gif(self, gif_path):
-        try:
-            gif = Image.open(gif_path)
-        except Exception as error:
-            print(f"加载动画读取失败：{error}")
-            return
-        try:
-            while True:
-                self.frames.append(ImageTk.PhotoImage(gif.copy()))
-                gif.seek(len(self.frames))
-        except EOFError:
-            pass
-
-    def set_status(self, text):
-        if not self._running:
-            return
-        try:
-            self.status.config(text=text)
-            self.root.update()
-        except tk.TclError:
-            self._running = False
-
-    def _animate(self):
-        if not self._running or not self.frames:
-            return
-        try:
-            self.image_label.config(image=self.frames[self._i])
-        except tk.TclError:
-            self._running = False
-            return
-        self._i = (self._i + 1) % len(self.frames)
-        self.root.after(80, self._animate)
-
-    def lift(self):
-        if not self._running:
-            return
-        try:
-            self.frame.lift()
-        except tk.TclError:
-            self._running = False
-
-    def close(self):
-        self._running = False
-        try:
-            self.frame.destroy()
-        except tk.TclError:
-            pass
-
-
-class LoadingDialog(tk.Toplevel):
-    def __init__(self, parent, gif_path):
-        super().__init__(parent)
-
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
-        self.transient(parent)
-        self.grab_set()
-
-        self.configure(bg="black")
-
-        parent.update_idletasks()
-
-        w, h = 120, 120
-        
-        parent.update_idletasks()
-
-        px = parent.winfo_rootx()
-        py = parent.winfo_rooty()
-        pw = parent.winfo_width()
-        ph = parent.winfo_height()
-
-        x = px + (pw - w) // 2
-        y = py + (ph - h) // 2
-
-        self.geometry(f"{w}x{h}+{x}+{y}")
-
-        self.label = tk.Label(self, bg="black")
-        self.label.pack(expand=True, fill="both")
-
-        self.frames = []
-        gif = Image.open(gif_path)
-        try:
-            while True:
-                self.frames.append(ImageTk.PhotoImage(gif.copy()))
-                gif.seek(len(self.frames))
-        except EOFError:
-            pass
-
-        self._i = 0
-        self._running = True
-        self.after(100, self._animate)
-        self.after(0, lambda: self.deiconify())
-
-    def _animate(self):
-        if not self._running:
-            return
-        self.label.config(image=self.frames[self._i])
-        self._i = (self._i + 1) % len(self.frames)
-        self.after(100, self._animate)
-
-    def close(self):
-        self._running = False
-        self.grab_release()
-        self.destroy()
-
-
 def create_directory_link(source, link) -> tuple[bool, str]:
     """把 link 建成指向 source 的目录符号链接。权限不够时只提权这一次。"""
     source = os.path.normpath(str(source))
@@ -1236,30 +1063,24 @@ if not getattr(sys, 'frozen', False):
 
 if __name__ == "__main__":
     # 单例检查。管理员权限改到具体操作时再申请。
-    kernel32 = ctypes.windll.kernel32
     user32 = ctypes.windll.user32
     if not _acquire_app_mutex():
         print("已有实例运行中, 显示实例窗口...")
-        # 查找已有实例的主窗口
-        hwnd = user32.FindWindowW(None, APP_FULL_NAME)  
+        hwnd = user32.FindWindowW(None, APP_FULL_NAME)
         if hwnd:
-            # 发送自定义消息通知已有实例显示窗口
             user32.SendMessageW(hwnd, WM_SHOW_WINDOW, 0, 0)
-            # 激活已有实例窗口
-            user32.ShowWindow(hwnd, 1)  # SW_SHOWNORMAL
+            user32.ShowWindow(hwnd, 1)
         sys.exit(0)
 
-    root = tk.Tk()
-    root.iconbitmap(LOGO_PATH)
-    
-    # -------- 全局字体设置 --------
-    default_font = tkFont.nametofont("TkDefaultFont")
-    default_font.configure(family="微软雅黑", size=10)  
-    # 可选：同时修改 TkHeadingFont/ TkTextFont
-    tkFont.nametofont("TkHeadingFont").configure(size=10)
-    tkFont.nametofont("TkTextFont").configure(size=10)
-
+    qt_app = install_app()
+    root = MainWindow()
+    root.setWindowTitle(APP_FULL_NAME)
+    root.setWindowIcon(window_icon(LOGO_PATH))
+    root._on_close = lambda: os._exit(0)
     splash = StartupSplash(root, LOADING_PATH)
-    app = FeatureController(root, splash)
-    
-    root.mainloop()
+    root.show()
+    splash.show()
+    splash.lift()
+    process_events()
+    FeatureController(root, splash)
+    sys.exit(qt_app.exec())
