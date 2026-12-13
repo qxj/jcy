@@ -816,7 +816,7 @@ class FeatureConfig:
                             "type": SWITCH,
                             "category": "Excel",
                             "target": "怪物属性",
-                            "event": "Automap动态可见(怪物血条,词缀隐藏)"
+                            "event": "小地图静态标点(保留名字和词缀)"
                         },
                         {
                             "fid": Function.EXCEL_STATES_REMOVE_BODY.value,
