@@ -626,7 +626,7 @@ class FeatureController:
 
             # Excel.关卡区域.怪物隔墙可见(不论视野)
             Function.EXCEL_LEVELS_MONSTER_DRAW.value: self.file_operations.switch_monster_draw,
-            # Excel.怪物属性.Automap动态可见(怪物血条,词缀隐藏)
+            # Excel.怪物属性.小地图静态标点(保留名字和词缀)
             Function.EXCEL_MONSTATS_AUTOMAP.value: self.file_operations.switch_excel_monstats_automap,
             # Excel.状态.寻找药水/物品后尸体消失
             Function.EXCEL_STATES_REMOVE_BODY.value: self.file_operations.switch_excel_states_remove_body,

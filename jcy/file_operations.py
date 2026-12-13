@@ -7613,21 +7613,74 @@ class FileOperations:
 
 
     def switch_excel_monstats_automap(self, value):
-        """Excel.怪物属性.Automap动态可见(怪物血条,词缀隐藏)"""
+        """小地图静态标点。automapCel 用红叶的格子，名字改回原字符串，并清掉旧的 interact=1。"""
         switch = str(value) == "1"
+        name_count, name_total = self._restore_monstats_names()
+        cel_count, cel_total = self._apply_monstats2_automap(switch)
+        return name_count + cel_count, name_total + cel_total
 
-        file1 = "data/global/excel/monstats.txt"
-        key1 = "Id"
-        records1 = {}
-        for k, v in MONSTATS_CONFIG.items():
-            if switch:
-                if k in MONSTER_BLACKLIST:
-                    records1[k] = {"NameStr": v, "interact": "1"} 
-                else:
-                    records1[k] = {"NameStr": "MonsterName", "interact": "1"} 
-            else:
-                records1[k] = {"NameStr": v, "interact": ""}
-        return self.common_modify_excel(file=file1, key=key1, records=records1)
+    def _restore_monstats_names(self):
+        """去掉用空名字和 interact=1 把怪物画上小地图的旧做法。"""
+        records = {
+            monster_id: {"NameStr": name, "interact": ""}
+            for monster_id, name in MONSTATS_CONFIG.items()
+        }
+        return self.common_modify_excel(
+            file="data/global/excel/monstats.txt",
+            key="Id",
+            records=records,
+        )
+
+    def _apply_monstats2_automap(self, enabled):
+        """按红叶的格子号给怪物打静态小地图点。barricadetower 的原版格子不动。
+
+        按制表符改 automapCel 这一列。不用 csv 模块，避免剥掉装备栏里的引号。
+        """
+        map_path = os.path.join(MOD_PATH, r"config/data/automap-cel.json")
+        original_path = os.path.join(MOD_PATH, r"config/original/excel/monstats2.txt")
+        target_path = os.path.join(MOD_PATH, r"data/global/excel/monstats2.txt")
+        try:
+            with open(map_path, "r", encoding="utf-8") as handle:
+                mapping = json.load(handle)
+            if not os.path.exists(target_path):
+                os.makedirs(os.path.dirname(target_path), exist_ok=True)
+                shutil.copyfile(original_path, target_path)
+
+            with open(target_path, "r", encoding="utf-8", newline="") as handle:
+                text = handle.read()
+            newline = "\r\n" if "\r\n" in text else "\n"
+            lines = text.splitlines()
+            header = lines[0].split("\t")
+            id_idx = header.index("Id")
+            cel_idx = header.index("automapCel")
+
+            count = 0
+            out = [lines[0]]
+            for line in lines[1:]:
+                if not line:
+                    out.append(line)
+                    continue
+                cols = line.split("\t")
+                if len(cols) <= cel_idx:
+                    out.append(line)
+                    continue
+                cel = mapping.get(cols[id_idx])
+                if cel is None:
+                    out.append(line)
+                    continue
+                cols[cel_idx] = cel if enabled else ""
+                out.append("\t".join(cols))
+                count += 1
+
+            body = newline.join(out)
+            if text.endswith(("\n", "\r\n")):
+                body += newline
+            with open(target_path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(body)
+            return count, len(mapping)
+        except Exception as e:
+            print(f"apply_monstats2_automap: {e}")
+            return 0, 1
 
 
     def switch_excel_states_remove_body(self, value):
