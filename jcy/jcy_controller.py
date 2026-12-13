@@ -9,7 +9,7 @@ import shutil
 import sys
 import threading
 import time
-from PySide6.QtCore import QTimer
+import traceback
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QListWidget, QPushButton, QVBoxLayout
 from win11toast import toast
 import subprocess
@@ -953,6 +953,8 @@ class FeatureController:
             self._relaunch_elevated([])
             return
 
+        # 控件只能在界面线程读。工作线程里读会卡住，加载框也关不掉。
+        values = {fid: var.get() for fid, var in self.feature_view.feature_vars.items()}
         loading = LoadingDialog(self.master, LOADING_PATH)
         loading.update_idletasks()
         loading.update()
@@ -961,10 +963,16 @@ class FeatureController:
         MIN_SHOW = 0.5
 
         def worker():
-            result = self.apply_settings_core()
-            elapsed = time.time() - start_time
-            delay = max(0, MIN_SHOW - elapsed)
-            post_to_ui(lambda: QTimer.singleShot(int(delay * 1000), lambda: self._finish_apply(loading, result)))
+            try:
+                result = self.apply_settings_core(values)
+            except Exception as exc:
+                traceback.print_exc()
+                post_to_ui(lambda exc=exc: self._fail_apply(loading, exc))
+                return
+            remaining = MIN_SHOW - (time.time() - start_time)
+            if remaining > 0:
+                time.sleep(remaining)
+            post_to_ui(lambda result=result: self._finish_apply(loading, result))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -978,7 +986,12 @@ class FeatureController:
             messagebox.showinfo("完成", "无变化!")
 
 
-    def apply_settings_core(self):
+    def _fail_apply(self, loading, exc):
+        loading.close()
+        messagebox.showerror("应用失败", str(exc), parent=self.master)
+
+
+    def apply_settings_core(self, values):
         """
         应用所有功能设置，执行文件操作。
         此方法被“应用设置”按钮调用。
@@ -987,9 +1000,8 @@ class FeatureController:
         self.dialogs = "" # 每次应用设置前清空 dialogs
         changes_detected = False
         
-        # 更新jcy_config.SETTINGS
-        for fid, var in self.feature_view.feature_vars.items():
-            jcy_config.SETTINGS[fid] = var.get()
+        for fid, value in values.items():
+            jcy_config.SETTINGS[fid] = value
 
         # -------------------- 自定义面板功能 --------------------
         for tab in self.feature_config.all_features_config.get("tabs"):
